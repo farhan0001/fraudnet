@@ -2,8 +2,7 @@
 
 A graph-powered fraud detection and investigation platform that models financial transactions, account relationships, shared devices, and IP addresses as a connected network — detecting fraud rings, money laundering chains, and suspicious behavioral patterns that are invisible in relational databases.
 
-**Live Demo:** [your-deployed-url.vercel.app](https://your-deployed-url.vercel.app)  
-**Screen Recording:** [link-to-recording]
+**Live Demo:** [Live](https://fraudnet.vercel.app/) 
 
 ---
 
