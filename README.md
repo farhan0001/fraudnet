@@ -401,6 +401,7 @@ Open `http://localhost:3000`
 
 ### Frontend (Vercel)
 ```bash
+npx vercel login
 cd frontend
 npx vercel --prod
 ```
