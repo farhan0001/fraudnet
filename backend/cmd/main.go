@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"os"
 	"time"
 
@@ -14,6 +15,29 @@ import (
 	"github.com/gin-contrib/cors"
 	"github.com/gin-gonic/gin"
 )
+
+func autoSeedIfEmpty() {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	needsSeed, err := db.NeedsSeed(ctx)
+	if err != nil {
+		logger.Error("auto-seed check failed", "error", err)
+		return
+	}
+	if !needsSeed {
+		logger.Info("database already has data, skipping auto-seed")
+		return
+	}
+
+	logger.Info("database is empty, starting auto-seed")
+	if err := seed.Run(); err != nil {
+		logger.Error("auto-seed failed", "error", err)
+		return
+	}
+	cache.AppCache.Flush()
+	logger.Info("auto-seed complete")
+}
 
 func main() {
 	cfg := config.Load()
@@ -39,6 +63,14 @@ func main() {
 			os.Exit(1)
 		}
 		return
+	}
+
+	// Auto-seed an empty database (e.g. a fresh or wiped free-tier instance).
+	// Runs in the background so the server binds its port immediately and
+	// platform health checks don't time out while ~8k nodes are written.
+	// Set AUTO_SEED=false to disable.
+	if os.Getenv("AUTO_SEED") != "false" {
+		go autoSeedIfEmpty()
 	}
 
 	// Setup Gin
