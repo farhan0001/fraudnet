@@ -8,6 +8,7 @@ import (
 
 	"github.com/fraud-detector/backend/internal/db"
 	"github.com/fraud-detector/backend/internal/logger"
+	"github.com/neo4j/neo4j-go-driver/v5/neo4j"
 )
 
 var cities = []string{"New York", "Los Angeles", "Chicago", "Miami", "Houston", "San Francisco", "Boston", "Seattle", "Denver", "Atlanta", "Dallas", "Phoenix", "Philadelphia", "Detroit", "Portland", "Las Vegas", "Orlando", "Nashville", "Austin", "San Diego"}
@@ -20,15 +21,25 @@ var osTypes = []string{"Android", "iOS", "Windows", "macOS", "Linux"}
 var browsers = []string{"Chrome", "Safari", "Firefox", "Edge", "Brave", "Tor Browser"}
 var txTypes = []string{"transfer", "withdrawal", "deposit", "payment"}
 
+// batchSize is the number of rows sent per UNWIND query. Each batch is one
+// round trip and one transaction, instead of one round trip per row.
+const batchSize = 1000
+
+const createTransactionQuery = `UNWIND $rows AS row
+	MATCH (from:Account {id: row.fromId}), (to:Account {id: row.toId})
+	CREATE (t:Transaction {id: row.id, amount: row.amount, currency: row.currency, type: row.type, status: row.status, timestamp: row.timestamp})
+	CREATE (from)-[:PERFORMED]->(t)
+	CREATE (t)-[:TO]->(to)`
+
 func Run() error {
 	ctx := context.Background()
 	session := db.GetWriteSession(ctx)
 	defer session.Close(ctx)
+	start := time.Now()
 
 	logger.Info("🔄 Clearing existing data...")
-	_, err := session.Run(ctx, "MATCH (n) DETACH DELETE n", nil)
-	if err != nil {
-		return fmt.Errorf("failed to clear data: %w", err)
+	if err := writeBatches(ctx, session, "clear data", "MATCH (n) DETACH DELETE n", nil); err != nil {
+		return err
 	}
 
 	logger.Info("📦 Creating indexes...")
@@ -44,8 +55,7 @@ func Run() error {
 		"CREATE INDEX IF NOT EXISTS FOR (t:Transaction) ON (t.status)",
 	}
 	for _, idx := range indexes {
-		_, err := session.Run(ctx, idx, nil)
-		if err != nil {
+		if err := writeBatches(ctx, session, "create index", idx, nil); err != nil {
 			logger.Warn("index creation failed", "error", err)
 		}
 	}
@@ -75,7 +85,7 @@ func Run() error {
 			accountType = "business"
 		}
 
-		acc := map[string]interface{}{
+		accounts[i] = map[string]interface{}{
 			"id":          fmt.Sprintf("ACC-%04d", i+1),
 			"name":        firstNames[rng.Intn(len(firstNames))] + " " + lastNames[rng.Intn(len(lastNames))],
 			"email":       fmt.Sprintf("user%d@example.com", i+1),
@@ -86,17 +96,15 @@ func Run() error {
 			"accountType": accountType,
 			"city":        cities[rng.Intn(len(cities))],
 		}
-		accounts[i] = acc
-
-		_, err := session.Run(ctx,
-			`CREATE (a:Account {
-				id: $id, name: $name, email: $email, phone: $phone,
-				riskScore: $riskScore, status: $status, createdAt: $createdAt,
-				accountType: $accountType, city: $city
-			})`, acc)
-		if err != nil {
-			return fmt.Errorf("failed to create account %d: %w", i, err)
-		}
+	}
+	if err := writeBatches(ctx, session, "create accounts",
+		`UNWIND $rows AS row
+		 CREATE (a:Account {
+			id: row.id, name: row.name, email: row.email, phone: row.phone,
+			riskScore: row.riskScore, status: row.status, createdAt: row.createdAt,
+			accountType: row.accountType, city: row.city
+		 })`, accounts); err != nil {
+		return err
 	}
 
 	// ========= DEVICES (200) =========
@@ -104,20 +112,19 @@ func Run() error {
 	logger.Info("📱 Creating devices...", "count", numDevices)
 	devices := make([]map[string]interface{}, numDevices)
 	for i := 0; i < numDevices; i++ {
-		dev := map[string]interface{}{
+		devices[i] = map[string]interface{}{
 			"id":          fmt.Sprintf("DEV-%04d", i+1),
 			"fingerprint": fmt.Sprintf("fp_%s_%d", randomHex(rng, 12), i),
 			"type":        deviceTypes[rng.Intn(len(deviceTypes))],
 			"os":          osTypes[rng.Intn(len(osTypes))],
 			"browser":     browsers[rng.Intn(len(browsers))],
 		}
-		devices[i] = dev
-
-		_, err := session.Run(ctx,
-			`CREATE (d:Device {id: $id, fingerprint: $fingerprint, type: $type, os: $os, browser: $browser})`, dev)
-		if err != nil {
-			return fmt.Errorf("failed to create device %d: %w", i, err)
-		}
+	}
+	if err := writeBatches(ctx, session, "create devices",
+		`UNWIND $rows AS row
+		 CREATE (d:Device {id: row.id, fingerprint: row.fingerprint, type: row.type, os: row.os, browser: row.browser})`,
+		devices); err != nil {
+		return err
 	}
 
 	// ========= IP ADDRESSES (150) =========
@@ -127,7 +134,7 @@ func Run() error {
 	for i := 0; i < numIPs; i++ {
 		isVPN := i < 50
 		isTor := i >= 50 && i < 90
-		ip := map[string]interface{}{
+		ips[i] = map[string]interface{}{
 			"id":      fmt.Sprintf("IP-%04d", i+1),
 			"address": fmt.Sprintf("%d.%d.%d.%d", rng.Intn(223)+1, rng.Intn(256), rng.Intn(256), rng.Intn(254)+1),
 			"city":    cities[rng.Intn(len(cities))],
@@ -135,16 +142,15 @@ func Run() error {
 			"isVpn":   isVPN,
 			"isTor":   isTor,
 		}
-		ips[i] = ip
-
-		_, err := session.Run(ctx,
-			`CREATE (ip:IPAddress {id: $id, address: $address, city: $city, country: $country, isVpn: $isVpn, isTor: $isTor})`, ip)
-		if err != nil {
-			return fmt.Errorf("failed to create IP %d: %w", i, err)
-		}
+	}
+	if err := writeBatches(ctx, session, "create IP addresses",
+		`UNWIND $rows AS row
+		 CREATE (ip:IPAddress {id: row.id, address: row.address, city: row.city, country: row.country, isVpn: row.isVpn, isTor: row.isTor})`,
+		ips); err != nil {
+		return err
 	}
 
-	// ========= MERCHANTS (25) =========
+	// ========= MERCHANTS (50) =========
 	numMerchants := 50
 	logger.Info("🏪 Creating merchants...", "count", numMerchants)
 	merchants := make([]map[string]interface{}, numMerchants)
@@ -155,7 +161,7 @@ func Run() error {
 		} else if i < 30 {
 			riskTier = "medium"
 		}
-		m := map[string]interface{}{
+		merchants[i] = map[string]interface{}{
 			"id":       fmt.Sprintf("MER-%04d", i+1),
 			"name":     merchantNames[i%len(merchantNames)],
 			"category": merchantCategories[rng.Intn(len(merchantCategories))],
@@ -163,18 +169,18 @@ func Run() error {
 			"city":     cities[rng.Intn(len(cities))],
 			"country":  "US",
 		}
-		merchants[i] = m
-
-		_, err := session.Run(ctx,
-			`CREATE (m:Merchant {id: $id, name: $name, category: $category, riskTier: $riskTier, city: $city, country: $country})`, m)
-		if err != nil {
-			return fmt.Errorf("failed to create merchant %d: %w", i, err)
-		}
+	}
+	if err := writeBatches(ctx, session, "create merchants",
+		`UNWIND $rows AS row
+		 CREATE (m:Merchant {id: row.id, name: row.name, category: row.category, riskTier: row.riskTier, city: row.city, country: row.country})`,
+		merchants); err != nil {
+		return err
 	}
 
 	// ========= TRANSACTIONS (6000) =========
 	numTransactions := 6000
 	logger.Info("💸 Creating transactions...", "count", numTransactions)
+	transactions := make([]map[string]interface{}, 0, numTransactions)
 	for i := 0; i < numTransactions; i++ {
 		fromIdx := rng.Intn(numAccounts)
 		toIdx := rng.Intn(numAccounts)
@@ -206,7 +212,7 @@ func Run() error {
 			status = "blocked"
 		}
 
-		tx := map[string]interface{}{
+		transactions = append(transactions, map[string]interface{}{
 			"id":        fmt.Sprintf("TX-%05d", i+1),
 			"amount":    amount,
 			"currency":  "USD",
@@ -215,24 +221,19 @@ func Run() error {
 			"timestamp": randomDateTime(rng, 2024),
 			"fromId":    accounts[fromIdx]["id"],
 			"toId":      accounts[toIdx]["id"],
-		}
-
-		_, err := session.Run(ctx,
-			`MATCH (from:Account {id: $fromId}), (to:Account {id: $toId})
-			 CREATE (t:Transaction {id: $id, amount: $amount, currency: $currency, type: $type, status: $status, timestamp: $timestamp})
-			 CREATE (from)-[:PERFORMED]->(t)
-			 CREATE (t)-[:TO]->(to)`, tx)
-		if err != nil {
-			return fmt.Errorf("failed to create transaction %d: %w", i, err)
-		}
+		})
+	}
+	if err := writeBatches(ctx, session, "create transactions", createTransactionQuery, transactions); err != nil {
+		return err
 	}
 
 	// ========= INTER-RING BRIDGE TRANSACTIONS =========
 	// Ensure all fraud ring clusters are reachable from each other
 	logger.Info("🌉 Creating bridge transactions between rings...")
+	var extraTx []map[string]interface{}
 	bridges := [][2]int{{5, 35}, {10, 65}, {25, 95}, {40, 125}, {70, 145}, {15, 300}, {50, 400}, {80, 500}, {100, 600}, {130, 700}}
 	for i, bridge := range bridges {
-		tx := map[string]interface{}{
+		extraTx = append(extraTx, map[string]interface{}{
 			"id":        fmt.Sprintf("TX-BR-%03d", i+1),
 			"amount":    rng.Float64()*5000 + 1000,
 			"currency":  "USD",
@@ -241,19 +242,14 @@ func Run() error {
 			"timestamp": randomDateTime(rng, 2024),
 			"fromId":    accounts[bridge[0]]["id"],
 			"toId":      accounts[bridge[1]%numAccounts]["id"],
-		}
-		_, _ = session.Run(ctx,
-			`MATCH (from:Account {id: $fromId}), (to:Account {id: $toId})
-			 CREATE (t:Transaction {id: $id, amount: $amount, currency: $currency, type: $type, status: $status, timestamp: $timestamp})
-			 CREATE (from)-[:PERFORMED]->(t)
-			 CREATE (t)-[:TO]->(to)`, tx)
+		})
 	}
 
 	// ========= BACKBONE CONNECTIONS =========
 	// Create a chain that connects every 10th account to ensure graph connectivity
 	logger.Info("🔗 Creating backbone connectivity chain...")
 	for i := 0; i < numAccounts-10; i += 10 {
-		tx := map[string]interface{}{
+		extraTx = append(extraTx, map[string]interface{}{
 			"id":        fmt.Sprintf("TX-CHAIN-%04d", i),
 			"amount":    rng.Float64()*1000 + 50,
 			"currency":  "USD",
@@ -262,12 +258,7 @@ func Run() error {
 			"timestamp": randomDateTime(rng, 2024),
 			"fromId":    accounts[i]["id"],
 			"toId":      accounts[i+10]["id"],
-		}
-		_, _ = session.Run(ctx,
-			`MATCH (from:Account {id: $fromId}), (to:Account {id: $toId})
-			 CREATE (t:Transaction {id: $id, amount: $amount, currency: $currency, type: $type, status: $status, timestamp: $timestamp})
-			 CREATE (from)-[:PERFORMED]->(t)
-			 CREATE (t)-[:TO]->(to)`, tx)
+		})
 	}
 	// Also connect some random accounts across the graph for shorter paths
 	for i := 0; i < 50; i++ {
@@ -276,7 +267,7 @@ func Run() error {
 		for toIdx == fromIdx {
 			toIdx = rng.Intn(numAccounts)
 		}
-		tx := map[string]interface{}{
+		extraTx = append(extraTx, map[string]interface{}{
 			"id":        fmt.Sprintf("TX-XLINK-%03d", i),
 			"amount":    rng.Float64()*2000 + 100,
 			"currency":  "USD",
@@ -285,12 +276,7 @@ func Run() error {
 			"timestamp": randomDateTime(rng, 2024),
 			"fromId":    accounts[fromIdx]["id"],
 			"toId":      accounts[toIdx]["id"],
-		}
-		_, _ = session.Run(ctx,
-			`MATCH (from:Account {id: $fromId}), (to:Account {id: $toId})
-			 CREATE (t:Transaction {id: $id, amount: $amount, currency: $currency, type: $type, status: $status, timestamp: $timestamp})
-			 CREATE (from)-[:PERFORMED]->(t)
-			 CREATE (t)-[:TO]->(to)`, tx)
+		})
 	}
 
 	// ========= VELOCITY PATTERN TRANSACTIONS =========
@@ -307,7 +293,7 @@ func Run() error {
 				toIdx = rng.Intn(numAccounts)
 			}
 			hour := 8 + j*2 // Spread across the day: 8am, 10am, 12pm, etc.
-			tx := map[string]interface{}{
+			extraTx = append(extraTx, map[string]interface{}{
 				"id":        fmt.Sprintf("TX-VEL-%03d-%02d", vi, j),
 				"amount":    rng.Float64()*8000 + 500,
 				"currency":  "USD",
@@ -316,72 +302,76 @@ func Run() error {
 				"timestamp": fmt.Sprintf("%sT%02d:%02d:00Z", day, hour, rng.Intn(60)),
 				"fromId":    accounts[accIdx]["id"],
 				"toId":      accounts[toIdx]["id"],
-			}
-			_, _ = session.Run(ctx,
-				`MATCH (from:Account {id: $fromId}), (to:Account {id: $toId})
-				 CREATE (t:Transaction {id: $id, amount: $amount, currency: $currency, type: $type, status: $status, timestamp: $timestamp})
-				 CREATE (from)-[:PERFORMED]->(t)
-				 CREATE (t)-[:TO]->(to)`, tx)
+			})
 		}
+	}
+	if err := writeBatches(ctx, session, "create bridge/backbone/velocity transactions", createTransactionQuery, extraTx); err != nil {
+		return err
 	}
 
 	// ========= DEVICE RELATIONSHIPS =========
 	logger.Info("🔗 Creating device relationships...")
+	var deviceLinks []map[string]interface{}
+	linkDevice := func(accIdx, devIdx int) {
+		deviceLinks = append(deviceLinks, map[string]interface{}{"accId": accounts[accIdx]["id"], "devId": devices[devIdx]["id"]})
+	}
 	// Fraud ring 1: accounts 0-29 share 8 devices
 	for i := 0; i < 30; i++ {
-		devIdx := rng.Intn(8)
-		_, _ = session.Run(ctx,
-			`MATCH (a:Account {id: $accId}), (d:Device {id: $devId}) MERGE (a)-[:USES_DEVICE]->(d)`,
-			map[string]interface{}{"accId": accounts[i]["id"], "devId": devices[devIdx]["id"]})
+		linkDevice(i, rng.Intn(8))
 	}
 	// Fraud ring 2: accounts 30-59 share 8 devices
 	for i := 30; i < 60; i++ {
-		devIdx := 8 + rng.Intn(8)
-		_, _ = session.Run(ctx,
-			`MATCH (a:Account {id: $accId}), (d:Device {id: $devId}) MERGE (a)-[:USES_DEVICE]->(d)`,
-			map[string]interface{}{"accId": accounts[i]["id"], "devId": devices[devIdx]["id"]})
+		linkDevice(i, 8+rng.Intn(8))
 	}
 	// Fraud ring 3: accounts 60-89 share 6 devices
 	for i := 60; i < 90; i++ {
-		devIdx := 16 + rng.Intn(6)
-		_, _ = session.Run(ctx,
-			`MATCH (a:Account {id: $accId}), (d:Device {id: $devId}) MERGE (a)-[:USES_DEVICE]->(d)`,
-			map[string]interface{}{"accId": accounts[i]["id"], "devId": devices[devIdx]["id"]})
+		linkDevice(i, 16+rng.Intn(6))
 	}
 	// Normal accounts use unique-ish devices
 	for i := 150; i < numAccounts; i++ {
-		devIdx := 22 + rng.Intn(numDevices-22)
-		_, _ = session.Run(ctx,
-			`MATCH (a:Account {id: $accId}), (d:Device {id: $devId}) MERGE (a)-[:USES_DEVICE]->(d)`,
-			map[string]interface{}{"accId": accounts[i]["id"], "devId": devices[devIdx]["id"]})
+		linkDevice(i, 22+rng.Intn(numDevices-22))
+	}
+	if err := writeBatches(ctx, session, "create device relationships",
+		`UNWIND $rows AS row
+		 MATCH (a:Account {id: row.accId}), (d:Device {id: row.devId})
+		 MERGE (a)-[:USES_DEVICE]->(d)`, deviceLinks); err != nil {
+		return err
 	}
 
 	// ========= IP RELATIONSHIPS =========
 	logger.Info("🌍 Creating IP relationships...")
+	var ipLinks []map[string]interface{}
 	for i := 0; i < 150; i++ {
 		ipIdx := rng.Intn(90) // Suspicious accounts use VPN/Tor IPs (0-89)
-		_, _ = session.Run(ctx,
-			`MATCH (a:Account {id: $accId}), (ip:IPAddress {id: $ipId}) MERGE (a)-[:LOGGED_FROM]->(ip)`,
-			map[string]interface{}{"accId": accounts[i]["id"], "ipId": ips[ipIdx]["id"]})
+		ipLinks = append(ipLinks, map[string]interface{}{"accId": accounts[i]["id"], "ipId": ips[ipIdx]["id"]})
 	}
 	for i := 150; i < numAccounts; i++ {
 		ipIdx := 90 + rng.Intn(numIPs-90)
-		_, _ = session.Run(ctx,
-			`MATCH (a:Account {id: $accId}), (ip:IPAddress {id: $ipId}) MERGE (a)-[:LOGGED_FROM]->(ip)`,
-			map[string]interface{}{"accId": accounts[i]["id"], "ipId": ips[ipIdx]["id"]})
+		ipLinks = append(ipLinks, map[string]interface{}{"accId": accounts[i]["id"], "ipId": ips[ipIdx]["id"]})
+	}
+	if err := writeBatches(ctx, session, "create IP relationships",
+		`UNWIND $rows AS row
+		 MATCH (a:Account {id: row.accId}), (ip:IPAddress {id: row.ipId})
+		 MERGE (a)-[:LOGGED_FROM]->(ip)`, ipLinks); err != nil {
+		return err
 	}
 
 	// ========= MERCHANT RELATIONSHIPS =========
 	logger.Info("🏪 Creating merchant relationships...")
+	var merchantLinks []map[string]interface{}
 	for i := 0; i < 500; i++ {
 		accIdx := rng.Intn(numAccounts)
 		merIdx := rng.Intn(numMerchants)
 		if accIdx < 150 {
 			merIdx = rng.Intn(15) // High-risk accounts use high-risk merchants
 		}
-		_, _ = session.Run(ctx,
-			`MATCH (a:Account {id: $accId}), (m:Merchant {id: $merId}) MERGE (a)-[:TRANSACTED_AT]->(m)`,
-			map[string]interface{}{"accId": accounts[accIdx]["id"], "merId": merchants[merIdx]["id"]})
+		merchantLinks = append(merchantLinks, map[string]interface{}{"accId": accounts[accIdx]["id"], "merId": merchants[merIdx]["id"]})
+	}
+	if err := writeBatches(ctx, session, "create merchant relationships",
+		`UNWIND $rows AS row
+		 MATCH (a:Account {id: row.accId}), (m:Merchant {id: row.merId})
+		 MERGE (a)-[:TRANSACTED_AT]->(m)`, merchantLinks); err != nil {
+		return err
 	}
 
 	// ========= FRAUD RINGS (5) =========
@@ -393,30 +383,23 @@ func Run() error {
 		{"id": "RING-004", "name": "Mule Account Chain", "riskLevel": "high", "description": "Linear chain of money mule accounts passing funds through 4-6 hops to obscure the origin. Each hop adds a small time delay to avoid velocity triggers."},
 		{"id": "RING-005", "name": "Cross-Border Wire Ring", "riskLevel": "medium", "description": "International wire transfer ring using shell companies and foreign exchange services. Exploits time zone differences for rapid cross-border movements."},
 	}
-	for _, ring := range rings {
-		_, _ = session.Run(ctx, `CREATE (fr:FraudRing {id: $id, name: $name, riskLevel: $riskLevel, description: $description})`, ring)
+	if err := writeBatches(ctx, session, "create fraud rings",
+		`UNWIND $rows AS row
+		 CREATE (fr:FraudRing {id: row.id, name: row.name, riskLevel: row.riskLevel, description: row.description})`,
+		rings); err != nil {
+		return err
 	}
 
-	// Link accounts to fraud rings
-	for i := 0; i < 30; i++ {
-		_, _ = session.Run(ctx, `MATCH (a:Account {id: $accId}), (fr:FraudRing {id: 'RING-001'}) CREATE (a)-[:MEMBER_OF]->(fr)`,
-			map[string]interface{}{"accId": accounts[i]["id"]})
+	// Link accounts to fraud rings: accounts 0-29 → RING-001, 30-59 → RING-002, ... 120-149 → RING-005
+	var ringMembers []map[string]interface{}
+	for i := 0; i < 150; i++ {
+		ringMembers = append(ringMembers, map[string]interface{}{"accId": accounts[i]["id"], "ringId": rings[i/30]["id"]})
 	}
-	for i := 30; i < 60; i++ {
-		_, _ = session.Run(ctx, `MATCH (a:Account {id: $accId}), (fr:FraudRing {id: 'RING-002'}) CREATE (a)-[:MEMBER_OF]->(fr)`,
-			map[string]interface{}{"accId": accounts[i]["id"]})
-	}
-	for i := 60; i < 90; i++ {
-		_, _ = session.Run(ctx, `MATCH (a:Account {id: $accId}), (fr:FraudRing {id: 'RING-003'}) CREATE (a)-[:MEMBER_OF]->(fr)`,
-			map[string]interface{}{"accId": accounts[i]["id"]})
-	}
-	for i := 90; i < 120; i++ {
-		_, _ = session.Run(ctx, `MATCH (a:Account {id: $accId}), (fr:FraudRing {id: 'RING-004'}) CREATE (a)-[:MEMBER_OF]->(fr)`,
-			map[string]interface{}{"accId": accounts[i]["id"]})
-	}
-	for i := 120; i < 150; i++ {
-		_, _ = session.Run(ctx, `MATCH (a:Account {id: $accId}), (fr:FraudRing {id: 'RING-005'}) CREATE (a)-[:MEMBER_OF]->(fr)`,
-			map[string]interface{}{"accId": accounts[i]["id"]})
+	if err := writeBatches(ctx, session, "link fraud ring members",
+		`UNWIND $rows AS row
+		 MATCH (a:Account {id: row.accId}), (fr:FraudRing {id: row.ringId})
+		 CREATE (a)-[:MEMBER_OF]->(fr)`, ringMembers); err != nil {
+		return err
 	}
 
 	// ========= ALERTS (250) =========
@@ -442,6 +425,7 @@ func Run() error {
 		"Funds received and immediately forwarded (pass-through pattern)",
 	}
 
+	alerts := make([]map[string]interface{}, 0, numAlerts)
 	for i := 0; i < numAlerts; i++ {
 		alertStatus := "open"
 		if i > 120 {
@@ -457,7 +441,7 @@ func Run() error {
 			severity = "high"
 		}
 
-		alert := map[string]interface{}{
+		alerts = append(alerts, map[string]interface{}{
 			"id":        fmt.Sprintf("ALERT-%04d", i+1),
 			"type":      alertTypes[rng.Intn(len(alertTypes))],
 			"severity":  severity,
@@ -465,14 +449,17 @@ func Run() error {
 			"timestamp": randomDateTime(rng, 2024),
 			"entityId":  accounts[rng.Intn(150)]["id"],
 			"status":    alertStatus,
-		}
-
-		_, _ = session.Run(ctx,
-			`CREATE (al:Alert {id: $id, type: $type, severity: $severity, message: $message, timestamp: $timestamp, entityId: $entityId, status: $status})`,
-			alert)
+		})
+	}
+	// Alerts must stay last: db.NeedsSeed treats "no Alert nodes" as "not seeded".
+	if err := writeBatches(ctx, session, "create alerts",
+		`UNWIND $rows AS row
+		 CREATE (al:Alert {id: row.id, type: row.type, severity: row.severity, message: row.message, timestamp: row.timestamp, entityId: row.entityId, status: row.status})`,
+		alerts); err != nil {
+		return err
 	}
 
-	logger.Info("✅ Seed data loaded successfully!")
+	logger.Info("✅ Seed data loaded successfully!", "duration", time.Since(start).Round(time.Millisecond).String())
 	logger.Info("   📊 1500 Accounts (150 high-risk, 150 medium-risk)")
 	logger.Info("   💸 6000 Transactions")
 	logger.Info("   📱 200 Devices (22 shared among fraud rings)")
@@ -481,6 +468,42 @@ func Run() error {
 	logger.Info("   🕸️  5 Fraud Rings (150 members total)")
 	logger.Info("   🚨 250 Alerts")
 
+	return nil
+}
+
+// writeBatches runs query once per chunk of up to batchSize rows, passing the
+// chunk as $rows, each chunk in its own managed write transaction (retried by
+// the driver on transient errors). With rows == nil the query runs once with
+// no parameters. Results are consumed so server-side errors are not lost.
+func writeBatches(ctx context.Context, session neo4j.SessionWithContext, step, query string, rows []map[string]interface{}) error {
+	run := func(params map[string]interface{}) error {
+		_, err := session.ExecuteWrite(ctx, func(tx neo4j.ManagedTransaction) (interface{}, error) {
+			result, err := tx.Run(ctx, query, params)
+			if err != nil {
+				return nil, err
+			}
+			return result.Consume(ctx)
+		})
+		return err
+	}
+
+	if rows == nil {
+		if err := run(nil); err != nil {
+			return fmt.Errorf("failed to %s: %w", step, err)
+		}
+		return nil
+	}
+
+	for begin := 0; begin < len(rows); begin += batchSize {
+		end := min(begin+batchSize, len(rows))
+		chunk := make([]interface{}, 0, end-begin)
+		for _, row := range rows[begin:end] {
+			chunk = append(chunk, row)
+		}
+		if err := run(map[string]interface{}{"rows": chunk}); err != nil {
+			return fmt.Errorf("failed to %s (rows %d-%d): %w", step, begin, end-1, err)
+		}
+	}
 	return nil
 }
 
